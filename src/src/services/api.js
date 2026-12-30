@@ -1,4 +1,3 @@
-
 const API_BASE_URL = 'http://127.0.0.1:5000'
 
 export async function analyseRequest(request) {
@@ -30,7 +29,6 @@ export async function analyseRequest(request) {
 
   const data = await response.json()
 
-  // Check that the response follows our agreed API structure.
   const requiredArrays = [
     'confirmed',
     'unclear',
