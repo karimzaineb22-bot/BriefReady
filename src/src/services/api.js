@@ -1,4 +1,5 @@
-const API_BASE_URL = 'http://127.0.0.1:5000'
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:5000'
 
 export async function analyseRequest(request) {
   if (!request || request.trim().length < 20) {
@@ -19,7 +20,7 @@ export async function analyseRequest(request) {
     })
   } catch {
     throw new Error(
-      'Cannot connect to the server. Please check whether the backend is running.'
+      'Cannot connect to the server. Please check your internet connection or backend status.'
     )
   }
 
