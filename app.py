@@ -1,22 +1,17 @@
+
 import os
 import json
 from pathlib import Path
+
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 from groq import Groq
 
+# Load local .env during development.
+# On Render, the key will come from environment variables.
 env_path = Path(__file__).resolve().parent / ".env"
-
-def load_api_key() -> str:
-    for enc in ("utf-8-sig", "utf-16", "utf-8"):
-        try:
-            load_dotenv(dotenv_path=env_path, override=True, encoding=enc)
-            if os.getenv("GROQ_API_KEY"):
-                return os.getenv("GROQ_API_KEY").strip()
-        except Exception:
-            continue
-    return ""
+load_dotenv(dotenv_path=env_path)
 
 app = Flask(__name__)
 CORS(app)
@@ -29,13 +24,20 @@ REQUIRED_LIST_FIELDS = [
     "questions",
 ]
 
-def format_analysis_response(raw_data: dict, user_request: str) -> dict:
+
+def load_api_key():
+    return os.getenv("GROQ_API_KEY", "").strip()
+
+
+def format_analysis_response(raw_data, user_request):
     formatted = {}
+
     for field in REQUIRED_LIST_FIELDS:
         value = raw_data.get(field)
         formatted[field] = value if isinstance(value, list) else []
 
     brief = raw_data.get("brief")
+
     if isinstance(brief, dict):
         formatted["brief"] = brief
     else:
@@ -47,49 +49,54 @@ def format_analysis_response(raw_data: dict, user_request: str) -> dict:
 
     return formatted
 
-def run_ai_extraction(user_request: str) -> dict:
+
+def run_ai_extraction(user_request):
     api_key = load_api_key()
+
     if not api_key:
-        raise ValueError(f"GROQ_API_KEY not found in {env_path}")
+        raise ValueError("GROQ_API_KEY is not configured.")
 
     client = Groq(api_key=api_key)
 
     system_prompt = """
     You are an expert technical project analyst for BriefReady.
-    Analyse the client's project request and extract requirements, classify them, and provide exact evidence quotes from the text.
-    Return ONLY valid JSON matching this exact structure:
+    Analyse the client's project request and extract requirements,
+    classify them, and provide exact evidence quotes from the text.
+
+    Return ONLY valid JSON matching this structure:
+
     {
         "confirmed": [
             {
-                "requirement": "Clear description of an explicitly confirmed requirement",
-                "quote": "Exact verbatim substring from the client's text supporting this"
+                "requirement": "Explicitly confirmed requirement",
+                "quote": "Exact quote from the client's text"
             }
         ],
         "unclear": [
             {
-                "requirement": "Requirement or detail mentioned ambiguously or needing clarification",
-                "quote": "Exact verbatim substring from the client's text showing the ambiguity"
+                "requirement": "Ambiguous requirement needing clarification",
+                "quote": "Exact quote showing the ambiguity"
             }
         ],
         "missing": [
             {
-                "requirement": "Important project detail not mentioned at all (e.g., timeline, budget, target platform, auth, hosting)"
+                "requirement": "Important detail not mentioned"
             }
         ],
         "checklist": [
             {
-                "item": "Actionable next step for the project team before starting development"
+                "item": "Actionable next step"
             }
         ],
         "questions": [
             {
-                "question": "Specific, polite clarifying question to ask the client"
+                "question": "Specific, polite clarifying question"
             }
         ],
         "brief": {
-            "overview": "Concise 2-3 sentence summary of the project goals",
-            "deliverables": "Comma-separated or concise summary of expected deliverables",
-            "timeline": "Extracted timeline or 'To be confirmed'"
+            "overview": "Concise 2-3 sentence project summary",
+            "deliverables": "Summary of expected deliverables",
+            "timeline": "Extracted timeline or To be confirmed"
         }
     }
     """
@@ -97,7 +104,10 @@ def run_ai_extraction(user_request: str) -> dict:
     chat_completion = client.chat.completions.create(
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Client Project Request:\n{user_request}"},
+            {
+                "role": "user",
+                "content": f"Client Project Request:\n{user_request}"
+            },
         ],
         model="openai/gpt-oss-120b",
         temperature=0.2,
@@ -107,9 +117,11 @@ def run_ai_extraction(user_request: str) -> dict:
     content = chat_completion.choices[0].message.content
     return json.loads(content)
 
+
 @app.route("/api/health", methods=["GET"])
 def health_check():
     return jsonify({"status": "ok"}), 200
+
 
 @app.route("/api/analyse", methods=["POST"])
 def analyse_request():
@@ -119,6 +131,7 @@ def analyse_request():
         return jsonify({"error": "Invalid JSON payload."}), 400
 
     user_request = data.get("request")
+
     if not isinstance(user_request, str) or len(user_request.strip()) < 20:
         return jsonify({
             "error": "Please enter a project request with more than 20 characters."
@@ -126,14 +139,18 @@ def analyse_request():
 
     try:
         raw_result = run_ai_extraction(user_request.strip())
-        response_payload = format_analysis_response(raw_result, user_request.strip())
+        response_payload = format_analysis_response(
+            raw_result,
+            user_request.strip()
+        )
         return jsonify(response_payload), 200
-    except Exception as exc:
-        print("ANALYSE ERROR:", exc)
+
+    except Exception:
+        app.logger.exception("Analysis failed")
         return jsonify({
-            "error": "Failed to analyse project request.",
-            "details": str(exc),
+            "error": "Failed to analyse project request. Please try again."
         }), 500
 
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)
