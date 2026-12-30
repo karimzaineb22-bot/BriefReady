@@ -1,666 +1,1283 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Clock,
+  Copy,
+  Eye,
+  FilePlus2,
+  FolderOpen,
+  History,
+  LayoutDashboard,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Sun,
+} from 'lucide-react'
+import { analyseRequest, checkBackendStatus } from './services/api'
+import {
+  EMPTY_BRIEF,
+  deriveTitleFromRequest,
+  downloadTextFile,
+  formatBriefText,
+  slugifyFilename,
+} from './utils/briefFormatters'
+import { getBriefStatus, getBriefStatusMeta } from './utils/briefStatus'
+import {
+  createHistoryEntry,
+  loadAnalysisHistory,
+  loadSavedBriefs,
+  loadSidebarCollapsed,
+  normalizeSavedChecklist,
+  saveAnalysisHistory,
+  saveBriefsList,
+  saveSidebarCollapsed,
+} from './utils/storage'
+import {
+  applyTheme,
+  getSystemTheme,
+  loadThemePreference,
+  saveThemePreference,
+} from './utils/theme'
+import { Sidebar } from './components/layout/Sidebar'
+import { TopBar } from './components/layout/TopBar'
+import { Modal } from './components/ui/Modal'
+import { ToastStack } from './components/ui/ToastStack'
+import { CommandPalette } from './components/ui/CommandPalette'
+import { VersionHistoryModal } from './components/analysis/VersionHistoryModal'
+import { OverviewView } from './views/OverviewView'
+import { WorkspaceView } from './views/WorkspaceView'
+import { ClientPreviewView } from './views/ClientPreviewView'
+import { SavedBriefsView } from './views/SavedBriefsView'
+import { HistoryView } from './views/HistoryView'
 
-import { useState } from 'react'
-import './App.css'
-import { analyseRequest } from './services/api'
+const MAX_VERSIONS_PER_BRIEF = 20
 
-const EMPTY_BRIEF =
-  'PROJECT BRIEF\n\nProject overview: To be confirmed.\n\nDeliverables: To be confirmed.\n\nTimeline: To be confirmed.\n\nConstraints: To be confirmed.\n\nOutstanding decisions: To be confirmed.'
-
-function getItemText(item) {
-  if (typeof item === 'string') return item
-
-  return (
-    item?.requirement ||
-    item?.question ||
-    item?.text ||
-    item?.item ||
-    item?.title ||
-    'Details to be confirmed'
-  )
-}
-
-function getBriefText(brief) {
-  if (!brief || typeof brief !== 'object') return EMPTY_BRIEF
-
-  return [
-    'PROJECT BRIEF',
-    '',
-    `Project overview: ${brief.overview || 'To be confirmed.'}`,
-    '',
-    `Deliverables: ${brief.deliverables || 'To be confirmed.'}`,
-    '',
-    `Timeline: ${brief.timeline || 'To be confirmed.'}`,
-    '',
-    `Constraints: ${brief.constraints || 'To be confirmed.'}`,
-    '',
-    `Outstanding decisions: ${brief.outstanding_decisions || 'To be confirmed.'}`
-  ].join('\n')
+function normalizeChecklistSignature(items) {
+  if (!Array.isArray(items)) return '[]'
+  return JSON.stringify([...items].map(String).sort())
 }
 
 function App() {
+  const [activeView, setActiveView] = useState('overview')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => loadSidebarCollapsed())
+  const [theme, setTheme] = useState(() => loadThemePreference())
+  const [systemTheme, setSystemTheme] = useState(() => getSystemTheme())
+  const [backendStatus, setBackendStatus] = useState('checking')
+  const isSubmittingRef = useRef(false)
+
+  const resolvedTheme = theme === 'system' ? systemTheme : theme
+
+  // Workspace state
   const [request, setRequest] = useState('')
   const [submittedRequest, setSubmittedRequest] = useState('')
-  const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const [analysis, setAnalysis] = useState(null)
   const [activeTab, setActiveTab] = useState('confirmed')
-  const [activeNav, setActiveNav] = useState('overview')
   const [checkedItems, setCheckedItems] = useState([])
   const [briefText, setBriefText] = useState(EMPTY_BRIEF)
-  const [copyMessage, setCopyMessage] = useState('')
-  const [saveMessage, setSaveMessage] = useState('')
+  const [briefStatus, setBriefStatus] = useState('draft')
+  const [briefRevision, setBriefRevision] = useState(0)
+  const [composerCollapsed, setComposerCollapsed] = useState(false)
+  const [scrollToResultsTick, setScrollToResultsTick] = useState(0)
 
-  const [savedBriefs, setSavedBriefs] = useState(() => {
-    try {
-      return JSON.parse(
-        localStorage.getItem('briefready_saved_briefs') || '[]'
-      )
-    } catch {
-      return []
-    }
+  // Active saved brief tracking (enables in-place updates, status sync & version history)
+  const [activeBriefId, setActiveBriefId] = useState(null)
+  const [activeBriefTitle, setActiveBriefTitle] = useState('')
+  const [savedSnapshot, setSavedSnapshot] = useState({
+    request: '',
+    briefText: EMPTY_BRIEF,
+    checklistSig: '[]',
+    status: 'draft',
   })
 
-  const navigate = (section) => {
-    setActiveNav(section)
+  // Persisted state
+  const [savedBriefs, setSavedBriefs] = useState(() => loadSavedBriefs())
+  const [history, setHistory] = useState(() => loadAnalysisHistory())
 
-    const targets = {
-      overview: null,
-      new: 'new-brief',
-      saved: 'saved-briefs',
-      history: 'history-section'
+  // Modals, overlays & notifications
+  const [toasts, setToasts] = useState([])
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [versionModalOpen, setVersionModalOpen] = useState(false)
+  const [saveModalTarget, setSaveModalTarget] = useState(null)
+  const [saveTitleInput, setSaveTitleInput] = useState('')
+  const [saveTitleError, setSaveTitleError] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleteHistoryTarget, setDeleteHistoryTarget] = useState(null)
+  const [clearHistoryOpen, setClearHistoryOpen] = useState(false)
+  const [discardDialog, setDiscardDialog] = useState(null)
+
+  const activeSavedBrief = useMemo(
+    () =>
+      activeBriefId !== null
+        ? savedBriefs.find((item) => item.id === activeBriefId) || null
+        : null,
+    [savedBriefs, activeBriefId]
+  )
+
+  const activeVersions = useMemo(
+    () => (Array.isArray(activeSavedBrief?.versions) ? activeSavedBrief.versions : []),
+    [activeSavedBrief]
+  )
+
+  const currentChecklistSig = useMemo(
+    () => normalizeChecklistSignature(checkedItems),
+    [checkedItems]
+  )
+
+  const isDirty = useMemo(() => {
+    const requestChanged =
+      request.trim() !== (savedSnapshot.request || '').trim()
+    const briefChanged = briefText !== savedSnapshot.briefText
+    const checklistChanged = currentChecklistSig !== savedSnapshot.checklistSig
+    const statusChanged = briefStatus !== savedSnapshot.status
+    return requestChanged || briefChanged || checklistChanged || statusChanged
+  }, [request, briefText, currentChecklistSig, briefStatus, savedSnapshot])
+
+  const hasActiveWork = Boolean(
+    request.trim() || submittedRequest.trim() || analysis
+  )
+  const hasPreviewableBrief = Boolean(
+    submittedRequest.trim() || analysis || (briefText && briefText !== EMPTY_BRIEF)
+  )
+
+  // Apply theme preference and listen to OS theme changes when set to "system"
+  useEffect(() => {
+    applyTheme(theme)
+    saveThemePreference(theme)
+
+    if (theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) {
+      return undefined
     }
 
-    if (section === 'overview') {
-      window.scrollTo({ top: 0, behavior: 'smooth' })
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    const handleOsChange = () => {
+      setSystemTheme(mediaQuery.matches ? 'dark' : 'light')
+      applyTheme('system')
+    }
+    mediaQuery.addEventListener('change', handleOsChange)
+    return () => mediaQuery.removeEventListener('change', handleOsChange)
+  }, [theme])
+
+  // Global Cmd/Ctrl + K command palette shortcut
+  useEffect(() => {
+    const handleGlobalKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((prev) => !prev)
+      }
+    }
+    document.addEventListener('keydown', handleGlobalKey)
+    return () => document.removeEventListener('keydown', handleGlobalKey)
+  }, [])
+
+  const handleToggleSidebarCollapse = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      saveSidebarCollapsed(next)
+      return next
+    })
+  }, [])
+
+  const addToast = useCallback((message, type = 'info') => {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    setToasts((prev) => [...prev.slice(-2), { id, message, type }])
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id))
+    }, 3600)
+  }, [])
+
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  const checkHealth = useCallback(async (showFeedback = false) => {
+    setBackendStatus('checking')
+    const ok = await checkBackendStatus()
+    setBackendStatus(ok ? 'online' : 'offline')
+    if (showFeedback) {
+      addToast(
+        ok
+          ? 'Connected to BriefReady backend API.'
+          : 'Backend still unreachable on http://127.0.0.1:5000.',
+        ok ? 'success' : 'error'
+      )
+    }
+  }, [addToast])
+
+  useEffect(() => {
+    let cancelled = false
+    checkBackendStatus().then((ok) => {
+      if (!cancelled) {
+        setBackendStatus(ok ? 'online' : 'offline')
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const navigate = useCallback((view) => {
+    setActiveView(view)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [])
+
+  const confirmIfNeeded = useCallback((action, options) => {
+    if (!options.when) {
+      action()
       return
     }
-
-    document.getElementById(targets[section])?.scrollIntoView({
-      behavior: 'smooth',
-      block: 'center'
+    setDiscardDialog({
+      title: options.title,
+      subtitle: options.subtitle,
+      body: options.body,
+      confirmLabel: options.confirmLabel || 'Discard & Continue',
+      onConfirm: () => {
+        setDiscardDialog(null)
+        action()
+      },
     })
-  }
+  }, [])
 
-  // Save briefs whenever the saved list changes.
-  const persistBriefs = (updatedBriefs) => {
-    setSavedBriefs(updatedBriefs)
-
-    try {
-      localStorage.setItem(
-        'briefready_saved_briefs',
-        JSON.stringify(updatedBriefs)
-      )
-    } catch {
-      setSaveMessage('Could not save. Browser storage may be full.')
+  const persistSavedBriefs = useCallback((updated) => {
+    setSavedBriefs(updated)
+    if (!saveBriefsList(updated)) {
+      addToast('Could not save. Browser storage may be full.', 'error')
+      return false
     }
-  }
+    return true
+  }, [addToast])
 
-  // Connect the Analyse button to the Flask API.
+  const persistHistory = useCallback((updated) => {
+    setHistory(updated)
+    saveAnalysisHistory(updated)
+  }, [])
+
   const handleAnalyse = async () => {
-    if (!request.trim()) {
+    if (isSubmittingRef.current) return
+    const trimmed = request.trim()
+    if (!trimmed) {
       setError('Please paste a project request first.')
       return
     }
-
-    if (request.trim().length < 20) {
-      setError('Please provide a little more detail about the project.')
+    if (trimmed.length < 20) {
+      setError('Please provide at least 20 characters so the AI has enough context.')
       return
     }
 
+    isSubmittingRef.current = true
     setError('')
     setLoading(true)
     setAnalysis(null)
-    setSubmittedRequest(request.trim())
+    setSubmittedRequest(trimmed)
     setActiveTab('confirmed')
     setCheckedItems([])
-    setCopyMessage('')
-    setSaveMessage('')
-    setActiveNav('new')
+    setActiveView('workspace')
+    setComposerCollapsed(false)
 
     try {
-      const result = await analyseRequest(request.trim())
+      const result = await analyseRequest(trimmed)
+      const generatedBrief = formatBriefText(result.brief)
 
       setAnalysis(result)
-      setBriefText(getBriefText(result.brief))
+      setBriefText(generatedBrief)
+      setBriefRevision((rev) => rev + 1)
+      setComposerCollapsed(true)
+      setScrollToResultsTick((tick) => tick + 1)
+      setBackendStatus('online')
+
+      if (activeBriefId === null) {
+        setBriefStatus('draft')
+        setSavedSnapshot({
+          request: trimmed,
+          briefText: generatedBrief,
+          checklistSig: '[]',
+          status: 'draft',
+        })
+      }
+
+      const entry = createHistoryEntry({
+        request: trimmed,
+        analysis: result,
+        brief: generatedBrief,
+      })
+      persistHistory([entry, ...history])
+      addToast('Analysis complete! Review requirements and quotes below.', 'success')
     } catch (err) {
-      setError(
-        err.message || 'Something went wrong. Please try again.'
-      )
+      const message = err.message || 'Something went wrong. Please try again.'
+      setError(message)
+      if (message.toLowerCase().includes('cannot connect')) {
+        setBackendStatus('offline')
+      }
+      addToast(message, 'error')
     } finally {
+      isSubmittingRef.current = false
       setLoading(false)
     }
   }
 
-  const handleClear = () => {
-    if (loading) return
-
+  const performClear = useCallback(() => {
     setRequest('')
     setSubmittedRequest('')
     setError('')
     setAnalysis(null)
     setCheckedItems([])
-    setCopyMessage('')
-    setSaveMessage('')
     setBriefText(EMPTY_BRIEF)
-  }
+    setBriefStatus('draft')
+    setBriefRevision((rev) => rev + 1)
+    setActiveBriefId(null)
+    setActiveBriefTitle('')
+    setComposerCollapsed(false)
+    setSavedSnapshot({
+      request: '',
+      briefText: EMPTY_BRIEF,
+      checklistSig: '[]',
+      status: 'draft',
+    })
+  }, [])
 
-  const toggleCheck = (item) => {
-    setCheckedItems((previous) =>
-      previous.includes(item)
-        ? previous.filter((value) => value !== item)
-        : [...previous, item]
-    )
-  }
-
-  const handleCopyBrief = async () => {
-    try {
-      await navigator.clipboard.writeText(briefText)
-      setCopyMessage('Brief copied successfully!')
-    } catch {
-      setCopyMessage('Copy failed. Please select and copy manually.')
-    }
-  }
-
-  const handleSaveBrief = () => {
-    if (!submittedRequest) {
-      setSaveMessage('Please analyse a project request before saving.')
-      return
-    }
-
-    const enteredTitle = window.prompt(
-      'Give this project brief a title:',
-      'My Project Brief'
-    )
-
-    if (enteredTitle === null) return
-
-    const title = enteredTitle.trim()
-
-    if (!title) {
-      setSaveMessage('Please enter a project title.')
-      return
-    }
-
-    const newBrief = {
-      id: Date.now(),
-      title,
-      request: submittedRequest,
-      brief: briefText,
-      checklist: checkedItems,
-      analysis,
-      date: new Date().toLocaleString()
-    }
-
-    persistBriefs([newBrief, ...savedBriefs])
-    setSaveMessage('Your brief has been saved successfully!')
-  }
-
-  const handleOpenBrief = (saved) => {
-    setRequest(saved.request)
-    setSubmittedRequest(saved.request)
-    setBriefText(saved.brief)
-    setCheckedItems(saved.checklist || [])
-    setAnalysis(saved.analysis || null)
-    setActiveTab('confirmed')
-    setCopyMessage('')
-    setSaveMessage('')
-    setError('')
-    setActiveNav('new')
-
-    document.getElementById('new-brief')?.scrollIntoView({
-      behavior: 'smooth',
-      block: 'start'
+  const handleRequestClear = () => {
+    if (loading) return
+    confirmIfNeeded(performClear, {
+      when: hasActiveWork,
+      title: 'Clear current workspace?',
+      subtitle: 'This will remove the current client request, analysis, and draft.',
+      body: isDirty
+        ? 'You have unsaved changes. Clearing will permanently discard them.'
+        : 'Your current analysis view will be cleared so you can start fresh.',
+      confirmLabel: 'Clear Workspace',
     })
   }
 
-  const handleDeleteBrief = (id) => {
-    const confirmed = window.confirm(
-      'Are you sure you want to delete this saved brief?'
+  const handleStartNew = useCallback(() => {
+    confirmIfNeeded(
+      () => {
+        performClear()
+        navigate('workspace')
+      },
+      {
+        when: isDirty || Boolean(analysis),
+        title: isDirty ? 'Discard unsaved changes?' : 'Start a new brief?',
+        subtitle: isDirty
+          ? 'You have unsaved edits in your current brief workspace.'
+          : 'This will clear the current analysis from the workspace.',
+        body: activeBriefTitle
+          ? `Starting a new brief will close “${activeBriefTitle}”. Saved briefs remain safe in My Briefs.`
+          : 'Save your current work to My Briefs first if you want to keep it.',
+        confirmLabel: isDirty ? 'Discard & Start New' : 'Start New Brief',
+      }
     )
+  }, [activeBriefTitle, analysis, confirmIfNeeded, isDirty, navigate, performClear])
 
-    if (!confirmed) return
+  const handleStartWithSample = (sampleText) => {
+    const applySample = () => {
+      performClear()
+      setRequest(sampleText)
+      setError('')
+      navigate('workspace')
+      addToast('Sample prompt loaded. Click “Analyse Request” to run the AI.', 'info')
+    }
 
-    persistBriefs(savedBriefs.filter((brief) => brief.id !== id))
+    confirmIfNeeded(applySample, {
+      when: isDirty || Boolean(analysis),
+      title: 'Replace current workspace?',
+      subtitle: 'Loading a sample prompt will replace your active request and results.',
+      body: isDirty
+        ? 'You have unsaved changes that will be lost if you continue.'
+        : 'Saved briefs in My Briefs will not be affected.',
+      confirmLabel: 'Load Sample Prompt',
+    })
   }
 
-  const confirmed = analysis?.confirmed || []
-  const unclear = analysis?.unclear || []
-  const missing = analysis?.missing || []
-  const checklist = analysis?.checklist || []
-  const questions = analysis?.questions || []
+  const handleToggleCheck = (key, idx) => {
+    setCheckedItems((prev) => {
+      const hasKey = prev.includes(key)
+      const hasIdx = prev.includes(idx)
+      if (hasKey || hasIdx) {
+        return prev.filter((item) => item !== key && item !== idx)
+      }
+      return [...prev, key]
+    })
+  }
 
-  const currentItems = {
-    confirmed,
-    unclear,
-    missing
-  }[activeTab] || []
+  const handleCopyText = useCallback(async (text, successMsg = 'Copied to clipboard!') => {
+    try {
+      await navigator.clipboard.writeText(text)
+      addToast(successMsg, 'success')
+    } catch {
+      addToast('Copy failed. Please select and copy manually.', 'error')
+    }
+  }, [addToast])
+
+  const handleExportFile = (content, ext, mimeType, titleOverride) => {
+    const titleForFile =
+      titleOverride || activeBriefTitle || deriveTitleFromRequest(submittedRequest)
+    const baseName = slugifyFilename(titleForFile)
+    downloadTextFile(`${baseName}.${ext}`, content, mimeType)
+    addToast(`Downloaded ${baseName}.${ext}`, 'success')
+  }
+
+  const handlePrintBrief = (isPdf = false) => {
+    const prevTitle = document.title
+    const docName =
+      activeBriefTitle?.trim() || deriveTitleFromRequest(submittedRequest) || 'Project Brief'
+    document.title = `${docName} — BriefReady`
+    if (isPdf) {
+      addToast('Select “Save as PDF” as the destination in the print dialog.', 'info')
+    }
+    setTimeout(() => {
+      window.print()
+      setTimeout(() => {
+        document.title = prevTitle
+      }, 300)
+    }, 60)
+  }
+
+  const handleResetToAiDraft = () => {
+    if (!analysis?.brief) return
+    const aiText = formatBriefText(analysis.brief)
+    setBriefText(aiText)
+    setBriefRevision((rev) => rev + 1)
+    addToast('Restored brief to the original AI draft.', 'info')
+  }
+
+  const handleUpdateSavedStatus = (id, nextStatus) => {
+    const existing = savedBriefs.find((item) => item.id === id)
+    if (!existing) return
+    const safeStatus = getBriefStatus(nextStatus)
+    if (getBriefStatus(existing) === safeStatus) return
+
+    const now = new Date()
+    const updatedList = savedBriefs.map((item) =>
+      item.id === id
+        ? { ...item, status: safeStatus, updatedAt: now.toISOString() }
+        : item
+    )
+    if (persistSavedBriefs(updatedList)) {
+      if (id === activeBriefId) {
+        setBriefStatus(safeStatus)
+        setSavedSnapshot((prev) => ({ ...prev, status: safeStatus }))
+      }
+      addToast(
+        `Marked “${existing.title}” as ${getBriefStatusMeta(safeStatus).label}.`,
+        'success'
+      )
+    }
+  }
+
+  const handleWorkspaceStatusChange = (nextStatus) => {
+    const safeStatus = getBriefStatus(nextStatus)
+    setBriefStatus(safeStatus)
+    if (activeBriefId !== null) {
+      handleUpdateSavedStatus(activeBriefId, safeStatus)
+    }
+  }
+
+  const openSaveModal = (target, mode = 'create') => {
+    const sourceRequest = target?.request || submittedRequest
+    if (!sourceRequest) {
+      addToast('Please analyse a project request before saving.', 'error')
+      return
+    }
+    const baseTitle =
+      mode === 'copy' && activeBriefTitle
+        ? `${activeBriefTitle} (Copy)`
+        : deriveTitleFromRequest(sourceRequest)
+
+    setSaveModalTarget({
+      mode,
+      request: target?.request ?? submittedRequest,
+      brief: target?.brief ?? briefText,
+      checklist: target?.checklist ?? checkedItems,
+      analysis: target?.analysis ?? analysis,
+      status: target?.status ?? briefStatus,
+      isWorkspaceSave: !target,
+    })
+    setSaveTitleInput(baseTitle)
+    setSaveTitleError('')
+  }
+
+  const handleSaveCurrentBrief = () => {
+    if (!submittedRequest) {
+      addToast('Please analyse a project request before saving.', 'error')
+      return
+    }
+
+    if (activeBriefId !== null) {
+      const existing = savedBriefs.find((item) => item.id === activeBriefId)
+      if (existing) {
+        const existingChecklistSig = normalizeChecklistSignature(
+          normalizeSavedChecklist(existing)
+        )
+        const contentChanged =
+          (existing.brief || '') !== briefText ||
+          (existing.request || '').trim() !== submittedRequest.trim() ||
+          existingChecklistSig !== currentChecklistSig
+        const statusChanged = getBriefStatus(existing) !== briefStatus
+
+        if (!contentChanged && !statusChanged) {
+          addToast('No changes to save — brief is already up to date.', 'info')
+          return
+        }
+
+        const now = new Date()
+        let nextVersions = Array.isArray(existing.versions) ? existing.versions : []
+
+        // Snapshot previous version only when content meaningfully changed
+        if (contentChanged) {
+          const maxNum = nextVersions.reduce(
+            (max, v) => Math.max(max, v.version || 0),
+            0
+          )
+          const snapshot = {
+            version: maxNum + 1,
+            savedAt: existing.updatedAt || existing.createdAt || now.toISOString(),
+            brief: existing.brief || EMPTY_BRIEF,
+            request: existing.request || '',
+            checklist: normalizeSavedChecklist(existing),
+            analysis: existing.analysis || null,
+            status: getBriefStatus(existing),
+          }
+          nextVersions = [snapshot, ...nextVersions].slice(0, MAX_VERSIONS_PER_BRIEF)
+        }
+
+        const updatedBrief = {
+          ...existing,
+          request: submittedRequest,
+          brief: briefText,
+          checklist: checkedItems,
+          analysis: analysis || null,
+          status: briefStatus,
+          versions: nextVersions,
+          updatedAt: now.toISOString(),
+          date: now.toLocaleString(),
+        }
+        const updatedList = savedBriefs.map((item) =>
+          item.id === activeBriefId ? updatedBrief : item
+        )
+        if (persistSavedBriefs(updatedList)) {
+          setSavedSnapshot({
+            request: submittedRequest,
+            briefText,
+            checklistSig: currentChecklistSig,
+            status: briefStatus,
+          })
+          addToast(
+            contentChanged
+              ? `Saved changes to “${existing.title}” (previous version preserved).`
+              : `Updated status on “${existing.title}”.`,
+            'success'
+          )
+        }
+        return
+      }
+    }
+
+    openSaveModal(null, 'create')
+  }
+
+  const handleRestoreVersion = (versionEntry) => {
+    if (!activeBriefId || !activeSavedBrief || !versionEntry) return
+    const now = new Date()
+    const currentVersions = Array.isArray(activeSavedBrief.versions)
+      ? activeSavedBrief.versions
+      : []
+    const maxNum = currentVersions.reduce(
+      (max, v) => Math.max(max, v.version || 0),
+      0
+    )
+
+    // Preserve the current version before restoring so nothing is lost
+    const backupSnapshot = {
+      version: maxNum + 1,
+      savedAt: activeSavedBrief.updatedAt || activeSavedBrief.createdAt || now.toISOString(),
+      brief: activeSavedBrief.brief || EMPTY_BRIEF,
+      request: activeSavedBrief.request || '',
+      checklist: normalizeSavedChecklist(activeSavedBrief),
+      analysis: activeSavedBrief.analysis || null,
+      status: getBriefStatus(activeSavedBrief),
+    }
+
+    const restoredChecklist = normalizeSavedChecklist(versionEntry)
+    const restoredStatus = getBriefStatus(versionEntry)
+    const restoredBrief = {
+      ...activeSavedBrief,
+      brief: versionEntry.brief || EMPTY_BRIEF,
+      request: versionEntry.request || activeSavedBrief.request,
+      checklist: restoredChecklist,
+      analysis: versionEntry.analysis || activeSavedBrief.analysis,
+      status: restoredStatus,
+      versions: [backupSnapshot, ...currentVersions].slice(0, MAX_VERSIONS_PER_BRIEF),
+      updatedAt: now.toISOString(),
+      date: now.toLocaleString(),
+    }
+
+    const updatedList = savedBriefs.map((item) =>
+      item.id === activeBriefId ? restoredBrief : item
+    )
+
+    if (persistSavedBriefs(updatedList)) {
+      setRequest(restoredBrief.request || '')
+      setSubmittedRequest(restoredBrief.request || '')
+      setBriefText(restoredBrief.brief)
+      setBriefStatus(restoredStatus)
+      setCheckedItems(restoredChecklist)
+      setAnalysis(restoredBrief.analysis || null)
+      setBriefRevision((rev) => rev + 1)
+      setSavedSnapshot({
+        request: restoredBrief.request || '',
+        briefText: restoredBrief.brief,
+        checklistSig: normalizeChecklistSignature(restoredChecklist),
+        status: restoredStatus,
+      })
+      setVersionModalOpen(false)
+      addToast(`Restored version v${versionEntry.version}.`, 'success')
+    }
+  }
+
+  const handleConfirmSave = (e) => {
+    e?.preventDefault()
+    const title = saveTitleInput.trim()
+    if (!title) {
+      setSaveTitleError('Please enter a project title before saving.')
+      return
+    }
+    setSaveTitleError('')
+
+    const now = new Date()
+    const statusToSave = getBriefStatus(saveModalTarget.status)
+    const newBrief = {
+      id: now.getTime(),
+      title,
+      status: statusToSave,
+      versions: [],
+      request: saveModalTarget.request,
+      brief: saveModalTarget.brief,
+      checklist: saveModalTarget.checklist || [],
+      analysis: saveModalTarget.analysis || null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      date: now.toLocaleString(),
+    }
+
+    if (persistSavedBriefs([newBrief, ...savedBriefs])) {
+      if (saveModalTarget.isWorkspaceSave) {
+        setActiveBriefId(newBrief.id)
+        setActiveBriefTitle(newBrief.title)
+        setBriefStatus(statusToSave)
+        setSavedSnapshot({
+          request: saveModalTarget.request,
+          briefText: saveModalTarget.brief,
+          checklistSig: normalizeChecklistSignature(saveModalTarget.checklist || []),
+          status: statusToSave,
+        })
+      }
+      addToast(
+        saveModalTarget.mode === 'copy'
+          ? `Saved new copy “${title}”.`
+          : `“${title}” saved to My Briefs.`,
+        'success'
+      )
+    }
+    setSaveModalTarget(null)
+    setSaveTitleInput('')
+  }
+
+  const loadSavedBriefIntoWorkspace = (saved, targetView = 'workspace') => {
+    const loadedRequest = saved.request || ''
+    const loadedBrief = saved.brief || EMPTY_BRIEF
+    const loadedChecklist = normalizeSavedChecklist(saved)
+    const loadedStatus = getBriefStatus(saved)
+
+    setRequest(loadedRequest)
+    setSubmittedRequest(loadedRequest)
+    setBriefText(loadedBrief)
+    setBriefStatus(loadedStatus)
+    setBriefRevision((rev) => rev + 1)
+    setCheckedItems(loadedChecklist)
+    setAnalysis(saved.analysis || null)
+    setActiveBriefId(saved.id)
+    setActiveBriefTitle(saved.title || '')
+    setActiveTab('confirmed')
+    setError('')
+    setComposerCollapsed(Boolean(saved.analysis))
+    setSavedSnapshot({
+      request: loadedRequest,
+      briefText: loadedBrief,
+      checklistSig: normalizeChecklistSignature(loadedChecklist),
+      status: loadedStatus,
+    })
+    navigate(targetView)
+    if (targetView === 'workspace') {
+      addToast(`Opened “${saved.title}”.`, 'info')
+    }
+  }
+
+  const handleOpenSavedBrief = (saved) => {
+    if (saved.id === activeBriefId && activeView !== 'workspace') {
+      navigate('workspace')
+      return
+    }
+    confirmIfNeeded(() => loadSavedBriefIntoWorkspace(saved, 'workspace'), {
+      when: isDirty && saved.id !== activeBriefId,
+      title: 'Discard unsaved changes?',
+      subtitle: 'Opening another brief will replace your unsaved workspace edits.',
+      body: `Any unsaved changes will be lost before opening “${saved.title}”.`,
+      confirmLabel: 'Discard & Open',
+    })
+  }
+
+  const handlePreviewSavedBrief = (saved) => {
+    if (saved.id === activeBriefId) {
+      navigate('preview')
+      return
+    }
+    confirmIfNeeded(() => loadSavedBriefIntoWorkspace(saved, 'preview'), {
+      when: isDirty && saved.id !== activeBriefId,
+      title: 'Discard unsaved changes?',
+      subtitle: 'Previewing another brief will replace your unsaved workspace edits.',
+      body: `Any unsaved changes will be lost before previewing “${saved.title}”.`,
+      confirmLabel: 'Discard & Preview',
+    })
+  }
+
+  const loadHistoryEntryIntoWorkspace = (entry) => {
+    const loadedRequest = entry.request || ''
+    const loadedBrief = entry.brief || formatBriefText(entry.analysis?.brief)
+
+    setRequest(loadedRequest)
+    setSubmittedRequest(loadedRequest)
+    setBriefText(loadedBrief)
+    setBriefStatus('draft')
+    setBriefRevision((rev) => rev + 1)
+    setCheckedItems([])
+    setAnalysis(entry.analysis || null)
+    setActiveBriefId(null)
+    setActiveBriefTitle('')
+    setActiveTab('confirmed')
+    setError('')
+    setComposerCollapsed(Boolean(entry.analysis))
+    setSavedSnapshot({
+      request: loadedRequest,
+      briefText: loadedBrief,
+      checklistSig: '[]',
+      status: 'draft',
+    })
+    navigate('workspace')
+    addToast('Loaded analysis from history.', 'info')
+  }
+
+  const handleOpenHistoryEntry = (entry) => {
+    confirmIfNeeded(() => loadHistoryEntryIntoWorkspace(entry), {
+      when: isDirty,
+      title: 'Discard unsaved changes?',
+      subtitle: 'Loading this history entry will replace your unsaved workspace edits.',
+      body: 'Save your current brief first if you want to keep your edits.',
+      confirmLabel: 'Discard & Re-open',
+    })
+  }
+
+  const handleConfirmDelete = () => {
+    if (!deleteTarget) return
+    const updated = savedBriefs.filter((item) => item.id !== deleteTarget.id)
+    if (persistSavedBriefs(updated)) {
+      if (deleteTarget.id === activeBriefId) {
+        setActiveBriefId(null)
+        setActiveBriefTitle('')
+      }
+      addToast(`Deleted “${deleteTarget.title}”.`, 'info')
+    }
+    setDeleteTarget(null)
+  }
+
+  const handleConfirmDeleteHistoryEntry = () => {
+    if (!deleteHistoryTarget) return
+    const updated = history.filter((item) => item.id !== deleteHistoryTarget.id)
+    persistHistory(updated)
+    setDeleteHistoryTarget(null)
+    addToast('History entry removed.', 'info')
+  }
+
+  const handleConfirmClearHistory = () => {
+    persistHistory([])
+    setClearHistoryOpen(false)
+    addToast('Analysis history cleared.', 'info')
+  }
+
+  const commandItems = useMemo(() => {
+    const items = [
+      {
+        id: 'nav-overview',
+        group: 'Navigation',
+        label: 'Go to Overview',
+        keywords: 'dashboard home stats',
+        icon: LayoutDashboard,
+        onSelect: () => navigate('overview'),
+      },
+      {
+        id: 'nav-workspace',
+        group: 'Navigation',
+        label: 'Go to New Brief Workspace',
+        keywords: 'editor analyse request',
+        icon: FilePlus2,
+        onSelect: () => navigate('workspace'),
+      },
+      {
+        id: 'nav-saved',
+        group: 'Navigation',
+        label: 'Go to My Briefs',
+        keywords: 'saved library',
+        icon: FolderOpen,
+        hint: savedBriefs.length > 0 ? String(savedBriefs.length) : undefined,
+        onSelect: () => navigate('saved'),
+      },
+      {
+        id: 'nav-history',
+        group: 'Navigation',
+        label: 'Go to Analysis History',
+        keywords: 'past runs log',
+        icon: Clock,
+        hint: history.length > 0 ? String(history.length) : undefined,
+        onSelect: () => navigate('history'),
+      },
+      {
+        id: 'action-new',
+        group: 'Actions',
+        label: 'New Analysis / Brief',
+        keywords: 'create start reset',
+        icon: FilePlus2,
+        onSelect: handleStartNew,
+      },
+    ]
+
+    if (hasPreviewableBrief) {
+      items.push(
+        {
+          id: 'action-preview',
+          group: 'Actions',
+          label: 'Preview Client Brief',
+          keywords: 'pdf print document share',
+          icon: Eye,
+          onSelect: () => navigate('preview'),
+        },
+        {
+          id: 'action-copy-brief',
+          group: 'Actions',
+          label: 'Copy Brief to Clipboard',
+          keywords: 'clipboard share',
+          icon: Copy,
+          onSelect: () => handleCopyText(briefText, 'Project brief copied to clipboard!'),
+        }
+      )
+    }
+
+    if (activeBriefId !== null) {
+      items.push({
+        id: 'action-versions',
+        group: 'Actions',
+        label: 'Open Version History',
+        keywords: 'restore previous snapshots',
+        icon: History,
+        hint: activeVersions.length > 0 ? `${activeVersions.length} saved` : undefined,
+        onSelect: () => setVersionModalOpen(true),
+      })
+    }
+
+    items.push(
+      {
+        id: 'theme-light',
+        group: 'Appearance',
+        label: 'Switch to Light Mode',
+        keywords: 'theme bright alabaster',
+        icon: Sun,
+        hint: theme === 'light' ? 'Active' : undefined,
+        onSelect: () => setTheme('light'),
+      },
+      {
+        id: 'theme-dark',
+        group: 'Appearance',
+        label: 'Switch to Dark Mode',
+        keywords: 'theme night dark',
+        icon: Moon,
+        hint: theme === 'dark' ? 'Active' : undefined,
+        onSelect: () => setTheme('dark'),
+      },
+      {
+        id: 'theme-system',
+        group: 'Appearance',
+        label: 'Use System Theme',
+        keywords: 'theme auto os',
+        icon: Monitor,
+        hint: theme === 'system' ? 'Active' : undefined,
+        onSelect: () => setTheme('system'),
+      },
+      {
+        id: 'layout-sidebar',
+        group: 'Layout',
+        label: sidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar',
+        keywords: 'navigation rail toggle',
+        icon: sidebarCollapsed ? PanelLeftOpen : PanelLeftClose,
+        onSelect: handleToggleSidebarCollapse,
+      }
+    )
+
+    return items
+  }, [
+    activeBriefId,
+    activeVersions.length,
+    briefText,
+    handleCopyText,
+    handleStartNew,
+    handleToggleSidebarCollapse,
+    hasPreviewableBrief,
+    history.length,
+    navigate,
+    savedBriefs.length,
+    sidebarCollapsed,
+    theme,
+  ])
+
+  const effectivePreviewTitle =
+    activeBriefTitle?.trim() || deriveTitleFromRequest(submittedRequest) || 'Project Brief'
 
   return (
-    <div className="app">
-      <aside className="sidebar">
-        <h2>✦ BriefReady</h2>
-        <p className="tagline">Clarity before commitment.</p>
+    <div className={`app-shell${sidebarCollapsed ? ' sidebar-is-collapsed' : ''}`}>
+      <Sidebar
+        activeView={activeView === 'preview' ? 'workspace' : activeView}
+        onNavigate={navigate}
+        savedCount={savedBriefs.length}
+        historyCount={history.length}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebarCollapse}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
 
-        <nav>
-          <a
-            className={activeNav === 'overview' ? 'active' : ''}
-            onClick={() => navigate('overview')}
-          >
-            ⌂ Overview
-          </a>
+      <div className="main-column">
+        <TopBar
+          activeView={activeView}
+          backendStatus={backendStatus}
+          onRetryHealth={() => checkHealth(true)}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
+          theme={theme}
+          resolvedTheme={resolvedTheme}
+          onThemeChange={setTheme}
+        />
 
-          <a
-            className={activeNav === 'new' ? 'active' : ''}
-            onClick={() => navigate('new')}
-          >
-            ✧ New Brief
-          </a>
-
-          <a
-            className={activeNav === 'saved' ? 'active' : ''}
-            onClick={() => navigate('saved')}
-          >
-            ▤ My Briefs
-          </a>
-
-          <a
-            className={activeNav === 'history' ? 'active' : ''}
-            onClick={() => navigate('history')}
-          >
-            ◷ History
-          </a>
-        </nav>
-
-        <div className="sidebar-bottom">
-          <span>✦</span>
-          <p>Your ideas deserve clarity.</p>
-        </div>
-      </aside>
-
-      <main className="workspace">
-        <header>
-          <span>WORKSPACE / {activeNav.toUpperCase()}</span>
-          <div className="profile">Z</div>
-        </header>
-
-        <section className="welcome" id="overview">
-          <div>
-            <p className="eyebrow">✦ YOUR PROJECT CLARITY SPACE</p>
-            <h1>
-              Let's make things<br />
-              <span>clear from the start.</span>
-            </h1>
-            <p className="description">
-              Turn vague project requests into clear, actionable briefs.
-              No guesswork. Just clarity.
-            </p>
-          </div>
-
-          <div className="robot">
-            <div className="robot-face">
-              <span>• •</span>
-              <small>ᴗ</small>
-            </div>
-            <div className="robot-body">✦</div>
-            <span className="sparkle sparkle-one">✧</span>
-            <span className="sparkle sparkle-two">✦</span>
-          </div>
-        </section>
-
-        <section className="input-card" id="new-brief">
-          <div className="card-heading">
-            <div>
-              <span className="step">STEP 01</span>
-              <h2>Start with the request</h2>
-              <p>Paste the project description exactly as your client shared it.</p>
-            </div>
-            <span className="document-icon">▤</span>
-          </div>
-
-          <textarea
-            value={request}
-            onChange={(e) => {
-              setRequest(e.target.value)
-              setError('')
-            }}
-            maxLength={5000}
-            disabled={loading}
-            placeholder="Example: I need a modern website for my bakery. It should be simple, attractive and ready ASAP..."
-          />
-
-          <div className="input-footer">
-            <span>✧ Your original wording stays visible.</span>
-            <span>{request.length}/5000 characters</span>
-          </div>
-
-          {error && <p className="error-message">{error}</p>}
-
-          <div className="action-row">
-            <button
-              className="clear-button"
-              onClick={handleClear}
-              disabled={loading}
-            >
-              Clear
-            </button>
-
-            <button
-              className="analyse-button"
-              onClick={handleAnalyse}
-              disabled={loading}
-            >
-              {loading ? 'Analysing...' : 'Analyse Request ↗'}
-            </button>
-          </div>
-        </section>
-
-        {loading && (
-          <section
-            className="analysis-card"
-            style={{
-              textAlign: 'center',
-              padding: '38px 24px',
-              marginTop: '24px'
-            }}
-          >
-            <div className="robot" style={{ margin: '0 auto 20px' }}>
-              <div className="robot-face">
-                <span>• •</span>
-                <small>ᴗ</small>
-              </div>
-              <div className="robot-body">✦</div>
-              <span className="sparkle sparkle-one">✧</span>
-              <span className="sparkle sparkle-two">✦</span>
-            </div>
-
-            <h2>Analysing your request</h2>
-            <p className="muted" style={{ marginTop: '10px' }}>
-              Separating confirmed requirements from unclear details...
-            </p>
-            <p className="muted" style={{ marginTop: '16px' }}>
-              Please wait while BriefReady processes your request.
-            </p>
-          </section>
-        )}
-
-        {submittedRequest && !loading && (
-          <section className="results-area">
-            <div className="results-heading">
-              <div>
-                <span className="step">STEP 02</span>
-                <h2>Your project analysis</h2>
-                <p>
-                  {analysis
-                    ? 'Your AI analysis is ready.'
-                    : 'Your request has been captured.'}
-                </p>
-              </div>
-
-              <span className="pending-label">
-                {analysis ? 'Analysis complete' : 'Analysis unavailable'}
-              </span>
-            </div>
-
-            {analysis && (
-              <>
-                <div className="status-grid">
-                  <div className="status-card confirmed">
-                    <span>✓</span>
-                    <h3>Confirmed</h3>
-                    <p>Explicitly stated requirements</p>
-                    <strong>{confirmed.length} found</strong>
-                  </div>
-
-                  <div className="status-card unclear">
-                    <span>?</span>
-                    <h3>Unclear</h3>
-                    <p>Vague or ambiguous wording</p>
-                    <strong>{unclear.length} found</strong>
-                  </div>
-
-                  <div className="status-card missing">
-                    <span>＋</span>
-                    <h3>Missing</h3>
-                    <p>Decisions not provided</p>
-                    <strong>{missing.length} found</strong>
-                  </div>
-                </div>
-              </>
-            )}
-
-            <div className="analysis-card">
-              <h3>✧ Original client request</h3>
-              <p className="original-text">{submittedRequest}</p>
-              <span className="evidence-note">
-                Original wording preserved for evidence checking.
-              </span>
-            </div>
-
-            <div className="analysis-card">
-              <h3>Requirement classification</h3>
-
-              <div className="tab-row">
-                {['confirmed', 'unclear', 'missing'].map((tab) => (
-                  <button
-                    key={tab}
-                    className={activeTab === tab ? 'tab active-tab' : 'tab'}
-                    onClick={() => setActiveTab(tab)}
-                  >
-                    {tab.charAt(0).toUpperCase() + tab.slice(1)}
-                  </button>
-                ))}
-              </div>
-
-              {analysis ? (
-                currentItems.length > 0 ? (
-                  <div style={{ display: 'grid', gap: '14px', marginTop: '20px' }}>
-                    {currentItems.map((item, index) => (
-                      <div
-                        key={index}
-                        style={{
-                          padding: '16px',
-                          border: '1px solid #e7e0ee',
-                          borderRadius: '12px',
-                          background: '#faf8fc'
-                        }}
-                      >
-                        <strong>{getItemText(item)}</strong>
-
-                        {item?.evidence && (
-                          <p className="evidence-note" style={{ marginTop: '10px' }}>
-                            Evidence: "{item.evidence}"
-                          </p>
-                        )}
-
-                        {item?.reason && (
-                          <p className="muted" style={{ marginTop: '8px' }}>
-                            Why it needs clarification: {item.reason}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="empty-analysis">
-                    <span>✧</span>
-                    <h3>No {activeTab} items returned</h3>
-                    <p>
-                      The backend did not identify any items in this category.
-                    </p>
-                  </div>
-                )
-              ) : (
-                <div className="empty-analysis">
-                  <span>!</span>
-                  <h3>Analysis not available</h3>
-                  <p>
-                    The request could not be analysed. Check the server
-                    connection and try again.
-                  </p>
-                  <button
-                    className="analyse-button"
-                    onClick={handleAnalyse}
-                    style={{ marginTop: '14px' }}
-                  >
-                    Try Again ↗
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="analysis-card">
-              <h3>▤ Deliverables checklist</h3>
-              <p className="muted">
-                Checklist items returned by the analysis engine.
-              </p>
-
-              {analysis && checklist.length > 0 ? (
-                checklist.map((item, index) => (
-                  <label className="check-item" key={index}>
-                    <input
-                      type="checkbox"
-                      checked={checkedItems.includes(index)}
-                      onChange={() => toggleCheck(index)}
-                    />
-                    {getItemText(item)}
-                  </label>
-                ))
-              ) : (
-                <p className="muted" style={{ marginTop: '16px' }}>
-                  {analysis
-                    ? 'No checklist items were returned.'
-                    : 'Checklist unavailable until analysis succeeds.'}
-                </p>
-              )}
-            </div>
-
-            <div className="analysis-card">
-              <h3>✉ Questions for the client</h3>
-
-              {analysis && questions.length > 0 ? (
-                <ol style={{ paddingLeft: '22px', lineHeight: '1.9' }}>
-                  {questions.map((item, index) => (
-                    <li key={index}>{getItemText(item)}</li>
-                  ))}
-                </ol>
-              ) : (
-                <div className="empty-analysis">
-                  <span>?</span>
-                  <p>
-                    {analysis
-                      ? 'No clarification questions were returned.'
-                      : 'Questions will appear after successful analysis.'}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="analysis-card brief-editor">
-              <div className="brief-header">
-                <div>
-                  <span className="step">STEP 03</span>
-                  <h3>✧ Your editable project brief</h3>
-                  <p className="muted">
-                    Review and edit before sharing with your client.
-                  </p>
-                </div>
-                <span className="document-icon">▤</span>
-              </div>
-
-              <textarea
-                className="brief-textarea"
-                value={briefText}
-                onChange={(e) => {
-                  setBriefText(e.target.value)
-                  setCopyMessage('')
-                  setSaveMessage('')
-                }}
-              />
-
-              <div className="brief-actions">
-                <span className="muted">You can edit this draft.</span>
-                <button className="clear-button" onClick={handleSaveBrief}>
-                  Save Brief ♡
-                </button>
-                <button className="analyse-button" onClick={handleCopyBrief}>
-                  Copy Brief ↗
-                </button>
-              </div>
-
-              {copyMessage && <p className="copy-message">{copyMessage}</p>}
-              {saveMessage && <p className="copy-message">{saveMessage}</p>}
-            </div>
-          </section>
-        )}
-
-        <section className="analysis-card navigation-placeholder" id="saved-briefs">
-          <span className="step">MY WORKSPACE</span>
-          <h3>▤ My Briefs</h3>
-          <p className="muted">
-            Your saved project briefs are stored in this browser.
-          </p>
-
-          {savedBriefs.length === 0 ? (
-            <div className="empty-analysis">
-              <span>▤</span>
-              <h3>No saved briefs yet</h3>
-              <p>Once you save a project brief, it will appear here.</p>
-            </div>
-          ) : (
-            <div style={{ display: 'grid', gap: '14px', marginTop: '20px' }}>
-              {savedBriefs.map((saved) => (
-                <div
-                  key={saved.id}
-                  style={{
-                    padding: '18px',
-                    border: '1px solid #e7e0ee',
-                    borderRadius: '14px',
-                    background: '#faf8fc'
-                  }}
-                >
-                  <h3>{saved.title}</h3>
-                  <p className="muted" style={{ margin: '8px 0' }}>
-                    Saved: {saved.date}
-                  </p>
-                  <p style={{ marginBottom: '14px', lineHeight: '1.6' }}>
-                    {saved.request.length > 150
-                      ? saved.request.slice(0, 150) + '...'
-                      : saved.request}
-                  </p>
-
-                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                    <button
-                      className="analyse-button"
-                      onClick={() => handleOpenBrief(saved)}
-                    >
-                      Open Brief ↗
-                    </button>
-                    <button
-                      className="clear-button"
-                      onClick={() => handleDeleteBrief(saved.id)}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+        <main className="content-container">
+          {activeView === 'overview' && (
+            <OverviewView
+              savedBriefs={savedBriefs}
+              history={history}
+              onStartNew={handleStartNew}
+              onStartWithSample={handleStartWithSample}
+              onNavigate={navigate}
+              onOpenSaved={handleOpenSavedBrief}
+              onOpenHistory={handleOpenHistoryEntry}
+            />
           )}
-        </section>
 
-        <section className="analysis-card navigation-placeholder" id="history-section">
-          <span className="step">ACTIVITY</span>
-          <h3>◷ Analysis History</h3>
-          <p className="muted">
-            Your previous project analyses will appear here once history
-            functionality is added.
-          </p>
-        </section>
+          {activeView === 'workspace' && (
+            <WorkspaceView
+              request={request}
+              onRequestChange={(value) => {
+                setRequest(value)
+                if (error) setError('')
+              }}
+              submittedRequest={submittedRequest}
+              loading={loading}
+              error={error}
+              analysis={analysis}
+              briefText={briefText}
+              briefRevision={briefRevision}
+              activeBriefId={activeBriefId}
+              activeBriefTitle={activeBriefTitle}
+              briefStatus={briefStatus}
+              onBriefStatusChange={handleWorkspaceStatusChange}
+              versionCount={activeVersions.length}
+              isDirty={isDirty}
+              composerCollapsed={composerCollapsed}
+              onComposerCollapsedChange={setComposerCollapsed}
+              scrollToResultsTick={scrollToResultsTick}
+              onBriefTextChange={setBriefText}
+              onOpenPreview={() => navigate('preview')}
+              onOpenVersionHistory={() => setVersionModalOpen(true)}
+              checkedItems={checkedItems}
+              onToggleCheck={handleToggleCheck}
+              activeTab={activeTab}
+              onTabChange={setActiveTab}
+              onAnalyse={handleAnalyse}
+              onClear={handleRequestClear}
+              onSave={handleSaveCurrentBrief}
+              onSaveAsCopy={() => openSaveModal(null, 'copy')}
+              onResetToAiDraft={handleResetToAiDraft}
+              onCopyText={handleCopyText}
+              onExportFile={handleExportFile}
+              backendStatus={backendStatus}
+              onRetryHealth={() => checkHealth(true)}
+            />
+          )}
 
-        <footer>
-          BRIEFREADY · Built for clarity, designed for better projects.
+          {activeView === 'preview' && (
+            <ClientPreviewView
+              title={effectivePreviewTitle}
+              status={briefStatus}
+              briefText={briefText}
+              analysis={analysis}
+              checkedItems={checkedItems}
+              updatedAt={activeSavedBrief?.updatedAt || activeSavedBrief?.createdAt}
+              onBack={() => navigate('workspace')}
+              onCopy={() => handleCopyText(briefText, 'Project brief copied to clipboard!')}
+              onPrint={() => handlePrintBrief(false)}
+              onExportPdf={() => handlePrintBrief(true)}
+            />
+          )}
+
+          {activeView === 'saved' && (
+            <SavedBriefsView
+              savedBriefs={savedBriefs}
+              onOpenBrief={handleOpenSavedBrief}
+              onPreviewBrief={handlePreviewSavedBrief}
+              onCopyBrief={(saved) =>
+                handleCopyText(saved.brief, `Copied “${saved.title}”.`)
+              }
+              onStatusChange={handleUpdateSavedStatus}
+              onRequestDelete={setDeleteTarget}
+              onStartNew={handleStartNew}
+            />
+          )}
+
+          {activeView === 'history' && (
+            <HistoryView
+              history={history}
+              savedBriefs={savedBriefs}
+              onOpenEntry={handleOpenHistoryEntry}
+              onSaveEntry={(entry) =>
+                openSaveModal(
+                  {
+                    request: entry.request,
+                    brief: entry.brief || formatBriefText(entry.analysis?.brief),
+                    checklist: [],
+                    analysis: entry.analysis,
+                    status: 'draft',
+                  },
+                  'create'
+                )
+              }
+              onRequestDeleteEntry={setDeleteHistoryTarget}
+              onRequestClearHistory={() => setClearHistoryOpen(true)}
+              onStartNew={handleStartNew}
+            />
+          )}
+        </main>
+
+        <footer className="app-footer no-print">
+          <span>BRIEFREADY · Clarity before commitment.</span>
+          <span>Press Ctrl/⌘+K for commands · Data stays in your browser</span>
         </footer>
-      </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={commandItems}
+        onClose={() => setPaletteOpen(false)}
+      />
+
+      <VersionHistoryModal
+        open={versionModalOpen}
+        briefTitle={activeBriefTitle}
+        versions={activeVersions}
+        onClose={() => setVersionModalOpen(false)}
+        onRestoreVersion={handleRestoreVersion}
+      />
+
+      {/* Save Brief Modal */}
+      <Modal
+        open={Boolean(saveModalTarget)}
+        title={
+          saveModalTarget?.mode === 'copy'
+            ? 'Save as new copy'
+            : 'Save project brief'
+        }
+        subtitle={
+          saveModalTarget?.mode === 'copy'
+            ? 'Creates a separate brief in My Briefs without modifying the original.'
+            : 'Give this brief a clear name so you can find it quickly in My Briefs.'
+        }
+        onClose={() => setSaveModalTarget(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setSaveModalTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="save-brief-form"
+              className="btn btn-primary"
+            >
+              {saveModalTarget?.mode === 'copy' ? 'Save Copy' : 'Save Brief'}
+            </button>
+          </>
+        }
+      >
+        <form id="save-brief-form" onSubmit={handleConfirmSave}>
+          <label className="field-label" htmlFor="save-brief-title-input">
+            Brief Title
+          </label>
+          <input
+            id="save-brief-title-input"
+            type="text"
+            className="field-input"
+            value={saveTitleInput}
+            onChange={(e) => {
+              setSaveTitleInput(e.target.value)
+              if (saveTitleError) setSaveTitleError('')
+            }}
+            placeholder="e.g., Artisan Bakery Website Redesign"
+            autoFocus
+            maxLength={120}
+            aria-invalid={Boolean(saveTitleError)}
+            aria-describedby={saveTitleError ? 'save-brief-title-error' : undefined}
+          />
+          {saveTitleError && (
+            <p className="field-error" id="save-brief-title-error" role="alert">
+              {saveTitleError}
+            </p>
+          )}
+        </form>
+      </Modal>
+
+      {/* Discard / Clear Confirmation Modal */}
+      <Modal
+        open={Boolean(discardDialog)}
+        title={discardDialog?.title || 'Discard current work?'}
+        subtitle={discardDialog?.subtitle}
+        onClose={() => setDiscardDialog(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDiscardDialog(null)}
+            >
+              Keep Editing
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={discardDialog?.onConfirm}
+            >
+              {discardDialog?.confirmLabel || 'Discard'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          {discardDialog?.body}
+        </p>
+      </Modal>
+
+      {/* Delete Brief Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        title="Delete saved brief?"
+        subtitle="This removes the brief and its version history from browser storage."
+        onClose={() => setDeleteTarget(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDeleteTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={handleConfirmDelete}
+            >
+              Delete Brief
+            </button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          You are about to permanently remove{' '}
+          <strong style={{ color: 'var(--text-primary)' }}>
+            {deleteTarget?.title}
+          </strong>
+          .
+        </p>
+      </Modal>
+
+      {/* Delete Single History Entry Modal */}
+      <Modal
+        open={Boolean(deleteHistoryTarget)}
+        title="Delete history entry?"
+        subtitle="Saved briefs in My Briefs will not be affected."
+        onClose={() => setDeleteHistoryTarget(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDeleteHistoryTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={handleConfirmDeleteHistoryEntry}
+            >
+              Delete Entry
+            </button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          Remove this recorded analysis from your history log?
+        </p>
+      </Modal>
+
+      {/* Clear History Confirmation Modal */}
+      <Modal
+        open={clearHistoryOpen}
+        title="Clear analysis history?"
+        subtitle="Saved briefs in My Briefs will not be affected."
+        onClose={() => setClearHistoryOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setClearHistoryOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={handleConfirmClearHistory}
+            >
+              Clear History
+            </button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          All {history.length} recorded analysis entries will be removed from this browser.
+        </p>
+      </Modal>
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   )
 }
